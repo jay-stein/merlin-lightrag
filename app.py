@@ -14,7 +14,7 @@ from typing import List, Dict, Any, Optional, Tuple
 import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
-from pypdf import PdfReader
+import pdfplumber
 
 import networkx as nx
 
@@ -95,11 +95,27 @@ MARKER_RE = re.compile(r"\[\[(?:DOC:([^\]]+)|PAGE:(\d+))\]\]")
 
 
 def extract_pdf_text_by_page(pdf_bytes: bytes) -> List[Dict[str, Any]]:
-    reader = PdfReader(io.BytesIO(pdf_bytes))
     pages = []
-    for i, page in enumerate(reader.pages, start=1):
-        text = page.extract_text() or ""
-        pages.append({"page": i, "text": text})
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for i, page in enumerate(pdf.pages, start=1):
+            # Extract tables separately for structured representation
+            tables = page.extract_tables() or []
+            table_text = ""
+            for table in tables:
+                for row in table:
+                    cells = [str(c).strip() if c else "" for c in row]
+                    table_text += " | ".join(cells) + "\n"
+                table_text += "\n"
+
+            # Extract full page text
+            body = page.extract_text() or ""
+
+            # Combine: body text + any table content not already captured
+            text = body
+            if table_text.strip():
+                text += "\n\n[Table]\n" + table_text.strip()
+
+            pages.append({"page": i, "text": text})
     return pages
 
 
@@ -275,16 +291,20 @@ class LightRAGAdapter:
             llm_model_func=make_openai_llm_func(self.llm_model_name),
         )
 
-    async def index_async(self, docs: List[str]) -> None:
+    async def index_one_async(self, doc: str) -> None:
+        """Index a single document. Caller manages progress reporting."""
         rag = None
         try:
             rag = self._make_rag()
             await rag.initialize_storages()
-            for d in docs:
-                await rag.ainsert(d)
+            await rag.ainsert(doc)
         finally:
             if rag:
                 await rag.finalize_storages()
+
+    async def check_api_async(self) -> None:
+        """Quick connectivity check — runs a minimal embedding call."""
+        await openai_embed(["test"])
 
     async def query_async(
         self,
@@ -835,13 +855,50 @@ with left:
         )
         runner = get_async_runner()
 
-        with st.spinner("Indexing with LightRAG… (this can take a while for many PDFs)"):
+        # --- API connectivity check ---
+        status_area = st.empty()
+        status_area.info("Checking OpenAI API connectivity…")
+        try:
+            runner.run(adapter.check_api_async())
+            status_area.success("API connection OK.")
+        except Exception as e:
+            status_area.empty()
+            st.error(
+                "Failed to connect to OpenAI API. Check your API key and base URL.\n\n"
+                f"**Error:** `{e}`"
+            )
+            st.stop()
+
+        # --- Index with progress ---
+        progress_bar = st.progress(0, text="Starting indexing…")
+        log_area = st.empty()
+        total = len(docs_to_insert)
+        failed = []
+
+        for idx, doc in enumerate(docs_to_insert):
+            doc_preview = doc[:80].replace("\n", " ").strip()
+            progress_bar.progress(
+                (idx) / total,
+                text=f"Indexing document {idx + 1} / {total}",
+            )
+            log_area.caption(f"Processing: `{doc_preview}…`")
             try:
-                runner.run(adapter.index_async(docs_to_insert))
+                runner.run(adapter.index_one_async(doc))
             except Exception as e:
-                st.error("Indexing failed. See details below.")
-                st.exception(e)
-                st.stop()
+                failed.append((idx + 1, str(e)[:200]))
+                log_area.warning(f"Document {idx + 1} failed: {e}")
+
+        progress_bar.progress(1.0, text="Indexing complete.")
+        log_area.empty()
+
+        if failed:
+            st.warning(
+                f"{len(failed)} / {total} document(s) failed to index. "
+                "The rest were indexed successfully."
+            )
+            with st.expander("Failed documents", expanded=False):
+                for num, err in failed:
+                    st.write(f"- Doc #{num}: `{err}`")
 
         os.makedirs(index_dir, exist_ok=True)
         try:

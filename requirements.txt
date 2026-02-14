@@ -1,6 +1,6 @@
 streamlit>=1.30
 python-dotenv
-pypdf
+pdfplumber
 lightrag-hku
 networkx
 openai
